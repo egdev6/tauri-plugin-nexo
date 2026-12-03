@@ -9,15 +9,20 @@ use std::{
 };
 
 use nexo_protocol::{
-    AppInfo, Capability, MAX_LINE_BYTES, MAX_MENU_ITEMS, MenuItem, Message, QuitReason, RejectCode,
-    VersionRange, decode, encode,
+    AppInfo, Capability, MAX_LINE_BYTES, MAX_MENU_ITEMS, MenuIcon, MenuItem, Message, QuitReason,
+    RejectCode, VersionRange, decode, encode,
 };
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
 };
 
 use crate::client::{
-    self, Config, Connect, Connection, Host, Icon, Job, QuitDecision, QuitResponder,
+    self, ActionResponder, Config, Connect, Connection, Host, Icon, Job, QuitDecision,
+    QuitResponder,
+};
+
+const LEGACY_REGISTERED: Message = Message::Registered {
+    action_result: false,
 };
 
 #[derive(Default)]
@@ -29,6 +34,8 @@ struct FakeHost {
     fail_show: Arc<AtomicBool>,
     fail_dispatch: AtomicBool,
     on_dispatch_failure: Mutex<Option<Job>>,
+    enable_action_results: AtomicBool,
+    action_responses: Mutex<VecDeque<ActionResponder>>,
     enable_show: AtomicBool,
     enable_quit: AtomicBool,
     auto_quit: Mutex<Option<QuitDecision>>,
@@ -84,11 +91,17 @@ impl Host for FakeHost {
             fail_show: self.fail_show.clone(),
         }))
     }
-    fn action(&self, item_id: String) {
+    fn action(&self, item_id: String, response: ActionResponder) {
         self.events
             .lock()
             .unwrap()
             .push(format!("action:{item_id}"));
+        if self.supports_action_results() {
+            self.action_responses.lock().unwrap().push_back(response);
+        }
+    }
+    fn supports_action_results(&self) -> bool {
+        self.enable_action_results.load(Ordering::SeqCst)
     }
     fn supports_show(&self) -> bool {
         self.enable_show.load(Ordering::SeqCst)
@@ -129,6 +142,9 @@ impl FakeHost {
     }
     fn events(&self) -> Vec<String> {
         self.events.lock().unwrap().clone()
+    }
+    fn action_response(&self) -> ActionResponder {
+        self.action_responses.lock().unwrap().pop_front().unwrap()
     }
     #[cfg(windows)]
     async fn wait_events(&self, count: usize) {
@@ -179,8 +195,8 @@ impl ScriptedConnector {
             *this.attempts.lock().unwrap() += 1;
             let stream = this.streams.lock().unwrap().pop_front();
             Box::pin(async move {
-                let candidate =
-                    stream.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing pipe"))?;
+                let candidate = stream
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing pipe"))?;
                 client::verify_server_user(CURRENT_SID, candidate.server_sid)?;
                 Ok(candidate.stream)
             })
@@ -233,6 +249,27 @@ impl Hub {
         interval: u32,
         capabilities: Vec<Capability>,
     ) {
+        self.handshake_with_registration(unified, menu, interval, capabilities, LEGACY_REGISTERED)
+            .await;
+    }
+    async fn handshake_with_results(&mut self, ack: bool) {
+        self.handshake_with_registration(
+            true,
+            &[item("capture")],
+            60_000,
+            vec![Capability::Menu, Capability::ActionResult],
+            Message::Registered { action_result: ack },
+        )
+        .await;
+    }
+    async fn handshake_with_registration(
+        &mut self,
+        unified: bool,
+        menu: &[MenuItem],
+        interval: u32,
+        capabilities: Vec<Capability>,
+        registered: Message,
+    ) {
         assert_eq!(
             self.receive().await,
             Message::Hello {
@@ -252,7 +289,7 @@ impl Hub {
                 capabilities,
             }
         );
-        self.send(Message::Registered).await;
+        self.send(registered).await;
         assert_eq!(
             self.receive().await,
             Message::Menu {
@@ -269,13 +306,16 @@ fn app() -> AppInfo {
         version: "1.0.0".into(),
     }
 }
-fn item(id: &str) -> MenuItem {
-    MenuItem {
+fn legacy_item(id: &str) -> crate::MenuItem {
+    crate::MenuItem {
         id: id.into(),
         label: id.into(),
         enabled: true,
         checked: None,
     }
+}
+fn item(id: &str) -> MenuItem {
+    legacy_item(id).into()
 }
 fn start(host: &Arc<FakeHost>, connector: &Arc<ScriptedConnector>) -> client::Handle {
     client::start(
@@ -314,7 +354,7 @@ async fn assert_capabilities(show: bool, quit: bool, capabilities: Vec<Capabilit
             capabilities
         }
     );
-    hub.send(Message::Registered).await;
+    hub.send(LEGACY_REGISTERED).await;
     assert_eq!(
         hub.receive().await,
         Message::Menu {
@@ -563,7 +603,7 @@ async fn t3_accepted_quit_never_finalizes_when_frames_cannot_be_written() {
         vec![Capability::Quit, Capability::Menu],
     )
     .await;
-    let mut large = item("large");
+    let mut large = legacy_item("large");
     large.label = "x".repeat(60_000);
     handle.replace_menu(vec![large]).unwrap();
     settle().await;
@@ -736,7 +776,7 @@ async fn t3_quit_timeout_closes_session_if_reply_cannot_be_written() {
     .await;
     settle().await;
     host.pump();
-    let mut large = item("large");
+    let mut large = legacy_item("large");
     large.label = "x".repeat(60_000);
     handle.replace_menu(vec![large]).unwrap();
     settle().await;
@@ -1009,6 +1049,19 @@ fn original_noop_init_remains_available() {
     use tauri::plugin::Plugin;
     let plugin = crate::init::<tauri::test::MockRuntime>();
     assert_eq!(plugin.name(), "nexo");
+}
+
+#[cfg(windows)]
+#[test]
+fn legacy_menu_builder_still_accepts_plain_items_and_callbacks() {
+    let options = crate::Options::<tauri::test::MockRuntime>::new(app(), |_| {
+        panic!("configure menus without creating a tray")
+    });
+    assert!(
+        options
+            .menu(vec![legacy_item("capture")], |_, _| {})
+            .is_ok()
+    );
 }
 
 async fn assert_untrusted_server_falls_back(server_sid: io::Result<String>) {
@@ -1284,7 +1337,7 @@ async fn oversized_menu_is_rejected_without_changing_the_registered_menu() {
     let handle = start(&host, &connector);
     assert!(
         handle
-            .replace_menu(vec![item("too-many"); MAX_MENU_ITEMS + 1])
+            .replace_menu(vec![legacy_item("too-many"); MAX_MENU_ITEMS + 1])
             .is_err()
     );
     hub.handshake(true, &[item("capture")]).await;
@@ -1299,10 +1352,16 @@ async fn menu_replacement_dispatches_known_actions_only() {
     let handle = start(&host, &connector);
     hub.handshake(true, &[item("capture")]).await;
     let items: Vec<_> = (0..MAX_MENU_ITEMS)
-        .map(|i| item(&format!("item-{i}")))
+        .map(|i| legacy_item(&format!("item-{i}")))
         .collect();
-    handle.replace_menu(items.clone()).unwrap();
-    assert_eq!(hub.receive().await, Message::Menu { items });
+    let expected_menu = items.iter().cloned().map(Into::into).collect();
+    handle.replace_menu(items).unwrap();
+    assert_eq!(
+        hub.receive().await,
+        Message::Menu {
+            items: expected_menu
+        }
+    );
     hub.send(Message::Action {
         item_id: "item-3".into(),
     })
@@ -1314,7 +1373,196 @@ async fn menu_replacement_dispatches_known_actions_only() {
     settle().await;
     host.pump();
     assert_eq!(host.events(), ["action:item-3"]);
-    handle.shutdown();
+    handle.shutdown_and_wait().await;
+    assert_eq!(hub.receive().await, Message::Bye);
+}
+
+#[tokio::test(start_paused = true)]
+async fn negotiated_action_results_cover_immediate_delivery_and_reply_once_per_action() {
+    let host = Arc::new(FakeHost::default());
+    host.enable_action_results.store(true, Ordering::SeqCst);
+    let connector = Arc::new(ScriptedConnector::default());
+    let mut hub = connector.add();
+    let handle = start(&host, &connector);
+    hub.handshake_with_results(true).await;
+    let at_limit = "é".repeat(200);
+    for (ok, message, expected) in [
+        (true, "Captured".into(), "Captured".into()),
+        (false, format!("{at_limit}💥"), at_limit),
+    ] {
+        hub.send(Message::Action {
+            item_id: "capture".into(),
+        })
+        .await;
+        settle().await;
+        host.pump();
+        host.action_response().respond(ok, Some(message));
+        assert_eq!(
+            hub.receive().await,
+            Message::ActionResult {
+                item_id: "capture".into(),
+                ok,
+                message: Some(expected),
+            }
+        );
+    }
+    assert_eq!(host.events(), ["action:capture", "action:capture"]);
+    handle.shutdown_and_wait().await;
+    assert_eq!(hub.receive().await, Message::Bye);
+}
+
+#[tokio::test(start_paused = true)]
+async fn result_callback_runs_against_legacy_hub_without_sending_new_message_type() {
+    let host = Arc::new(FakeHost::default());
+    host.enable_action_results.store(true, Ordering::SeqCst);
+    let connector = Arc::new(ScriptedConnector::default());
+    let mut hub = connector.add();
+    let handle = start(&host, &connector);
+    hub.handshake_with_results(false).await;
+    hub.send(Message::Action {
+        item_id: "capture".into(),
+    })
+    .await;
+    settle().await;
+    host.pump();
+    host.action_response().respond(true, None);
+    settle().await;
+    assert_eq!(host.events(), ["action:capture"]);
+    handle.shutdown_and_wait().await;
+    assert_eq!(hub.receive().await, Message::Bye);
+}
+
+#[tokio::test(start_paused = true)]
+async fn negotiated_results_report_unknown_items_and_abandoned_responses_as_errors() {
+    let host = Arc::new(FakeHost::default());
+    host.enable_action_results.store(true, Ordering::SeqCst);
+    let connector = Arc::new(ScriptedConnector::default());
+    let mut hub = connector.add();
+    let handle = start(&host, &connector);
+    hub.handshake_with_results(true).await;
+    for item_id in ["missing", "capture"] {
+        hub.send(Message::Action {
+            item_id: item_id.into(),
+        })
+        .await;
+        settle().await;
+        host.pump();
+        if item_id == "capture" {
+            drop(host.action_response());
+        }
+        assert_eq!(
+            hub.receive().await,
+            Message::ActionResult {
+                item_id: item_id.into(),
+                ok: false,
+                message: None,
+            }
+        );
+    }
+    assert_eq!(host.events(), ["action:capture"]);
+    handle.shutdown_and_wait().await;
+    assert_eq!(hub.receive().await, Message::Bye);
+}
+
+#[tokio::test(start_paused = true)]
+async fn responder_cannot_report_to_a_later_connection() {
+    let host = Arc::new(FakeHost::default());
+    host.enable_action_results.store(true, Ordering::SeqCst);
+    let connector = Arc::new(ScriptedConnector::default());
+    let mut hub = connector.add();
+    let handle = start(&host, &connector);
+    hub.handshake_with_results(true).await;
+    let action = Message::Action {
+        item_id: "capture".into(),
+    };
+    hub.send(action.clone()).await;
+    settle().await;
+    host.pump();
+    let old = host.action_response();
+    drop(hub);
+    settle().await;
+    host.pump();
+    let mut next = connector.add();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    next.handshake_with_results(true).await;
+    old.respond(false, Some("Stale".into()));
+    next.send(action).await;
+    settle().await;
+    host.pump();
+    host.action_response().respond(true, None);
+    assert_eq!(
+        next.receive().await,
+        Message::ActionResult {
+            item_id: "capture".into(),
+            ok: true,
+            message: None,
+        }
+    );
+    assert_eq!(
+        host.events(),
+        [
+            "action:capture",
+            "create",
+            "visible:false",
+            "action:capture"
+        ]
+    );
+    handle.shutdown_and_wait().await;
+    assert_eq!(next.receive().await, Message::Bye);
+}
+
+#[tokio::test(start_paused = true)]
+async fn menu_metadata_reaches_the_hub_and_rejected_replacement_leaves_it_unchanged() {
+    let host = Arc::new(FakeHost::default());
+    let connector = Arc::new(ScriptedConnector::default());
+    let mut hub = connector.add();
+    let initial = MenuItem {
+        icon: Some(MenuIcon::Camera),
+        group: Some("Recording".into()),
+        ..item("capture")
+    };
+    let handle = client::start(
+        Config {
+            app: app(),
+            menu: Some(vec![initial.clone()]),
+        },
+        host.clone(),
+        connector.connector(),
+    );
+    hub.handshake(true, &[initial]).await;
+    let group = "é".repeat(40);
+    let updated = MenuItem {
+        icon: Some(MenuIcon::Other("future-icon".into())),
+        group: Some(group.clone()),
+        ..item("updated")
+    };
+    handle
+        .replace_menu_with_metadata(vec![updated.clone()])
+        .unwrap();
+    assert_eq!(
+        hub.receive().await,
+        Message::Menu {
+            items: vec![updated]
+        }
+    );
+    assert_eq!(
+        handle.replace_menu_with_metadata(vec![MenuItem {
+            group: Some(format!("{group}💥")),
+            ..item("invalid")
+        }]),
+        Err("menu exceeds protocol limits")
+    );
+    for item_id in ["updated", "invalid"] {
+        hub.send(Message::Action {
+            item_id: item_id.into(),
+        })
+        .await;
+    }
+    settle().await;
+    host.pump();
+    assert_eq!(host.events(), ["action:updated"]);
+    handle.shutdown_and_wait().await;
+    assert_eq!(hub.receive().await, Message::Bye);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1432,7 +1680,7 @@ async fn initial_deadline_is_shared_across_welcome_and_registration() {
     assert_eq!(host.events(), ["create"]);
     assert!(
         hub.writer
-            .write_all(encode(1, &Message::Registered).unwrap().as_bytes())
+            .write_all(encode(1, &LEGACY_REGISTERED).unwrap().as_bytes())
             .await
             .is_err()
     );
@@ -1528,7 +1776,7 @@ async fn fragmented_utf8_crlf_frame_is_retained_across_control_events() {
     let split = frame.iter().position(|b| *b == 0xc3).unwrap() + 1;
     hub.raw(&frame[..split]).await;
     settle().await;
-    handle.replace_menu(vec![item("updated")]).unwrap();
+    handle.replace_menu(vec![legacy_item("updated")]).unwrap();
     assert_eq!(
         hub.receive().await,
         Message::Menu {
@@ -1672,12 +1920,12 @@ async fn canceled_partial_write_closes_the_session_instead_of_sending_bye() {
     let mut hub = connector.add_with_capacity(128);
     let handle = start(&host, &connector);
     hub.handshake(true, &[item("capture")]).await;
-    let mut large = item("large");
+    let mut large = legacy_item("large");
     large.label = "x".repeat(60_000);
     let expected = encode(
         1,
         &Message::Menu {
-            items: vec![large.clone()],
+            items: vec![large.clone().into()],
         },
     )
     .unwrap();
@@ -1719,7 +1967,7 @@ async fn menu_replacement_immediately_fences_a_queued_old_action() {
     })
     .await;
     settle().await;
-    handle.replace_menu(vec![item("updated")]).unwrap();
+    handle.replace_menu(vec![legacy_item("updated")]).unwrap();
     host.pump();
     assert!(host.events().is_empty());
     assert_eq!(
@@ -1786,7 +2034,7 @@ async fn welcome_checks_version_interval_boundaries_and_order() {
         })
         .await;
         assert!(matches!(hub.receive().await, Message::Register { .. }));
-        hub.send(Message::Registered).await;
+        hub.send(LEGACY_REGISTERED).await;
         assert_eq!(
             hub.receive().await,
             Message::Menu {
@@ -1795,7 +2043,7 @@ async fn welcome_checks_version_interval_boundaries_and_order() {
         );
         handle.shutdown();
     }
-    for wrong in [Message::Registered, Message::Unified { value: false }] {
+    for wrong in [LEGACY_REGISTERED, Message::Unified { value: false }] {
         let host = Arc::new(FakeHost::default());
         let connector = Arc::new(ScriptedConnector::default());
         let mut hub = connector.add();
@@ -1836,9 +2084,9 @@ async fn no_menu_configuration_advertises_no_unimplemented_capability() {
             capabilities: vec![]
         }
     );
-    hub.send(Message::Registered).await;
+    hub.send(LEGACY_REGISTERED).await;
     settle().await;
-    assert!(handle.replace_menu(vec![item("capture")]).is_err());
+    assert!(handle.replace_menu(vec![legacy_item("capture")]).is_err());
     handle.shutdown();
     assert_eq!(hub.receive().await, Message::Bye);
     host.pump();
@@ -2015,7 +2263,7 @@ async fn windows_scripted_pipe_handshake_menu_action_and_shutdown() {
         .unwrap();
     let mut hub = Hub::new(server);
     hub.handshake(true, &[item("capture")]).await;
-    handle.replace_menu(vec![item("next")]).unwrap();
+    handle.replace_menu(vec![legacy_item("next")]).unwrap();
     assert_eq!(
         hub.receive().await,
         Message::Menu {

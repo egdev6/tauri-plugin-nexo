@@ -1,6 +1,6 @@
 use std::{io, os::windows::io::AsRawHandle, ptr, sync::Arc};
 
-use nexo_protocol::{AppInfo, MenuItem, QuitReason, pipe_name};
+use nexo_protocol::{AppInfo, QuitReason, pipe_name};
 use tauri::{
     AppHandle, Manager, RunEvent, Runtime,
     plugin::{Builder, TauriPlugin},
@@ -21,20 +21,31 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::client::{self, Config, Connect, Connection, Handle, Host, Icon, Job, QuitResponder};
+use crate::{
+    MenuItem, MenuItemWithMetadata,
+    client::{
+        self, ActionResponder, Config, Connect, Connection, Handle, Host, Icon, Job, QuitResponder,
+    },
+};
 
 type Factory<R> = Arc<dyn Fn(&AppHandle<R>) -> tauri::Result<TrayIcon<R>> + Send + Sync>;
 type Action<R> = Arc<dyn Fn(&AppHandle<R>, &str) + Send + Sync>;
+type ReportingAction<R> = Arc<dyn Fn(&AppHandle<R>, &str, ActionResponder) + Send + Sync>;
 type Show<R> = Arc<dyn Fn(&AppHandle<R>) + Send + Sync>;
 type QuitDecisionCallback<R> = Arc<dyn Fn(&AppHandle<R>, QuitReason, QuitResponder) + Send + Sync>;
 type QuitFinalizeCallback<R> = Arc<dyn Fn(&AppHandle<R>) + Send + Sync>;
+
+enum MenuAction<R: Runtime> {
+    Plain(Action<R>),
+    Reporting(ReportingAction<R>),
+}
 
 /// Host-owned tray and optional menu integration for Windows.
 pub struct Options<R: Runtime> {
     app: AppInfo,
     factory: Factory<R>,
-    menu: Option<Vec<MenuItem>>,
-    action: Option<Action<R>>,
+    menu: Option<Vec<MenuItemWithMetadata>>,
+    action: Option<MenuAction<R>>,
     show: Option<Show<R>>,
     quit: Option<(QuitDecisionCallback<R>, QuitFinalizeCallback<R>)>,
 }
@@ -74,13 +85,40 @@ impl<R: Runtime> Options<R> {
 
     /// Enable the menu capability with a replacement list and an action callback.
     pub fn menu(
-        mut self,
+        self,
         items: Vec<MenuItem>,
         action: impl Fn(&AppHandle<R>, &str) + Send + Sync + 'static,
     ) -> Result<Self, &'static str> {
+        self.menu_with_metadata(items.into_iter().map(Into::into).collect(), action)
+    }
+
+    /// Enable a menu with optional widget icons and groups, without reporting action results.
+    pub fn menu_with_metadata(
+        self,
+        items: Vec<MenuItemWithMetadata>,
+        action: impl Fn(&AppHandle<R>, &str) + Send + Sync + 'static,
+    ) -> Result<Self, &'static str> {
+        self.set_menu(items, MenuAction::Plain(Arc::new(action)))
+    }
+
+    /// Enable a menu and advertise `action_result`. The callback receives a single-use responder
+    /// that sends a reply on hubs that support results.
+    pub fn menu_with_results(
+        self,
+        items: Vec<MenuItemWithMetadata>,
+        action: impl Fn(&AppHandle<R>, &str, ActionResponder) + Send + Sync + 'static,
+    ) -> Result<Self, &'static str> {
+        self.set_menu(items, MenuAction::Reporting(Arc::new(action)))
+    }
+
+    fn set_menu(
+        mut self,
+        items: Vec<MenuItemWithMetadata>,
+        action: MenuAction<R>,
+    ) -> Result<Self, &'static str> {
         client::validate_menu(&items)?;
         self.menu = Some(items);
-        self.action = Some(Arc::new(action));
+        self.action = Some(action);
         Ok(self)
     }
 }
@@ -135,7 +173,7 @@ pub fn configured<R: Runtime>(options: Options<R>) -> TauriPlugin<R> {
 struct TauriHost<R: Runtime> {
     app: AppHandle<R>,
     factory: Factory<R>,
-    action: Option<Action<R>>,
+    action: Option<MenuAction<R>>,
     show: Option<Show<R>>,
     quit: Option<(QuitDecisionCallback<R>, QuitFinalizeCallback<R>)>,
 }
@@ -158,10 +196,15 @@ impl<R: Runtime> Host for TauriHost<R> {
             .map(|icon| Box::new(TauriIcon(icon)) as Box<dyn Icon>)
             .map_err(|error| error.to_string())
     }
-    fn action(&self, item_id: String) {
-        if let Some(action) = &self.action {
-            action(&self.app, &item_id);
+    fn action(&self, item_id: String, response: ActionResponder) {
+        match &self.action {
+            Some(MenuAction::Plain(action)) => action(&self.app, &item_id),
+            Some(MenuAction::Reporting(action)) => action(&self.app, &item_id, response),
+            None => {}
         }
+    }
+    fn supports_action_results(&self) -> bool {
+        matches!(self.action, Some(MenuAction::Reporting(_)))
     }
     fn supports_show(&self) -> bool {
         self.show.is_some()

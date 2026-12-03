@@ -13,12 +13,28 @@ This repository contains two crates:
 
 ## Use it in an app
 
+Once the v0.2.0 tag is published:
+
 ```toml
 [target.'cfg(windows)'.dependencies]
-tauri-plugin-nexo = { git = "https://github.com/egdev6/tauri-plugin-nexo", tag = "v0.1.1" }
+tauri-plugin-nexo = { git = "https://github.com/egdev6/tauri-plugin-nexo", tag = "v0.2.0" }
 ```
 
-Setup, API and the manual check with the simulated hub are in the [plugin README](crates/tauri-plugin-nexo/README.md).
+Opt into reporting action outcomes with `Options::menu_with_results`. Supply
+`MenuItemWithMetadata` entries to set widget icons and groups, and reply after the action
+actually completes:
+
+```rust
+let options = options.menu_with_results(items, |app, id, reply| {
+    match perform_action(app, id) {
+        Ok(()) => reply.respond(true, None),
+        Err(message) => reply.respond(false, Some(message)),
+    }
+})?;
+```
+
+Existing `Options::menu` callbacks still work and do not send results. See the
+[plugin README](crates/tauri-plugin-nexo/README.md) for setup, a full example and manual checks.
 
 ## Development
 

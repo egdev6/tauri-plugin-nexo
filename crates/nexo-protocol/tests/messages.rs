@@ -5,7 +5,8 @@
 //! tests fail.
 
 use nexo_protocol::{
-    AppInfo, Capability, MenuItem, Message, QuitReason, RejectCode, VersionRange, decode, encode,
+    AppInfo, Capability, MenuIcon, MenuItem, Message, QuitReason, RejectCode, VersionRange, decode,
+    encode,
 };
 
 fn round_trip(line: &str, expected: Message) {
@@ -51,15 +52,52 @@ fn menu() {
                     label: "New capture".into(),
                     enabled: true,
                     checked: None,
+                    icon: None,
+                    group: None,
                 },
                 MenuItem {
                     id: "pause".into(),
                     label: "Pause".into(),
                     enabled: true,
                     checked: Some(false),
+                    icon: None,
+                    group: None,
                 },
             ],
         },
+    );
+}
+
+#[test]
+fn menu_with_metadata() {
+    round_trip(
+        r#"{"v":1,"type":"menu","items":[{"id":"pause","label":"Pause","enabled":true,"icon":"pause","group":"Recording"}]}"#,
+        Message::Menu {
+            items: vec![MenuItem {
+                id: "pause".into(),
+                label: "Pause".into(),
+                enabled: true,
+                checked: None,
+                icon: Some(MenuIcon::Pause),
+                group: Some("Recording".into()),
+            }],
+        },
+    );
+}
+
+#[test]
+fn action_result_message_is_truncated_on_encode() {
+    let at_limit = "é".repeat(200);
+    let result = Message::ActionResult {
+        item_id: "pause".into(),
+        ok: false,
+        message: Some(format!("{at_limit}💥")),
+    };
+    assert_eq!(
+        encode(1, &result).unwrap(),
+        format!(
+            "{{\"v\":1,\"type\":\"action_result\",\"item_id\":\"pause\",\"ok\":false,\"message\":\"{at_limit}\"}}\n"
+        )
     );
 }
 
@@ -114,7 +152,12 @@ fn welcome() {
 
 #[test]
 fn registered() {
-    round_trip(r#"{"v":1,"type":"registered"}"#, Message::Registered);
+    round_trip(
+        r#"{"v":1,"type":"registered"}"#,
+        Message::Registered {
+            action_result: false,
+        },
+    );
 }
 
 #[test]

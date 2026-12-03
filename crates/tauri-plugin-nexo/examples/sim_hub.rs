@@ -193,7 +193,9 @@ mod sim {
                             }
                             Message::Register { app, capabilities } if matches!(phase, Phase::Register) => {
                                 println!("Registered app: {} / {} / {}", app.id, app.name, app.version);
-                                send(&mut writer, Message::Registered).await?;
+                                send(&mut writer, Message::Registered {
+                                    action_result: capabilities.contains(&Capability::ActionResult),
+                                }).await?;
                                 phase = Phase::Ready(capabilities);
                             }
                             Message::Menu { items } if matches!(phase, Phase::Ready(_)) => {
@@ -202,6 +204,8 @@ mod sim {
                             Message::Heartbeat { seq } if matches!(phase, Phase::Ready(_)) => {
                                 send(&mut writer, Message::HeartbeatAck { seq }).await?;
                             }
+                            Message::ActionResult { .. }
+                                if matches!(&phase, Phase::Ready(caps) if caps.contains(&Capability::ActionResult)) => {}
                             Message::QuitResult { .. } if matches!(phase, Phase::Ready(_)) => {}
                             Message::Bye if matches!(phase, Phase::Ready(_)) => {
                                 println!("App sent bye");

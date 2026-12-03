@@ -66,7 +66,7 @@ receiver closes the connection.
 |---|---|---|---|
 | `v` | integer | yes | Protocol version of this message |
 | `type` | string | yes | Message type (§4) |
-| `id` | integer | only on requests that expect a reply | Correlates a reply with its request |
+| `id` | integer | on `quit` and `quit_result` | Correlates a quit reply with its request |
 
 Field names are `snake_case`. Unknown fields are ignored (see §7).
 
@@ -86,6 +86,7 @@ App                                   Hub
  |<------------------- unified {value} |   whenever the user changes the setting
  |<--------------------------- show    |
  |<---------------- action {item_id}   |
+ |  action_result {item_id, ok} ------>|   only if negotiated
  |<------------- quit {id, reason}     |
  |  quit_result {id, accepted} ------->|
  |  bye ------------------------------>|   before the app exits
@@ -114,7 +115,7 @@ App                                   Hub
 | `app.id` | Stable identifier. Must match the app's id in the catalog. Lowercase `[a-z0-9-]`. |
 | `app.name` | Display name, already localized by the app. |
 | `app.version` | Installed version (semver), shown in the hub. |
-| `capabilities` | What the app supports among `show`, `quit`, `menu`. The hub never sends a message for a capability the app did not declare. |
+| `capabilities` | What the app supports among `show`, `quit`, `menu`, `action_result`. The hub never sends a message for a capability the app did not declare. |
 
 The issue listed an integration level inside `register`. It is not needed: only apps with the
 plugin connect, so every connected app is at the "full" level by definition.
@@ -131,6 +132,31 @@ previous list; send it again when labels or states change.
 
 `checked` is optional; when present the hub renders a checkbox item. At most 20 items. The hub
 always adds "Open" (`show`) and "Quit" (`quit`) by itself, so the app must not include them.
+
+Widget metadata is optional:
+
+```json
+{"v":1,"type":"menu","items":[{"id":"pause","label":"Pause","enabled":true,"icon":"pause","group":"Recording"}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `icon` | One of `play`, `stop`, `pause`, `record`, `camera`, `note`, `bug`, `idea`, `open`, `settings`, `upload`, `download`, `refresh`, `star`. The decoder preserves unknown strings as `MenuIcon::Other`; receivers ignore them for rendering. |
+| `group` | Group label, at most **40 Unicode scalar values**. Longer labels are malformed. |
+
+**`action_result`** — completion of an `action`. An app advertising `action_result` alongside
+`menu` sends one reply per received `action` on a connection where the hub acknowledged support
+in `registered`.
+
+```json
+{"v":1,"type":"action_result","item_id":"pause","ok":true}
+{"v":1,"type":"action_result","item_id":"pause","ok":false,"message":"Nothing is playing"}
+```
+
+`item_id` echoes the action's id, `ok` indicates success, and `message` is optional plain text
+truncated to **200 Unicode scalar values** when encoded or decoded. The hub may show the result in
+the widget. It ignores results for items it did not send or that are older than its pending
+result window.
 
 **`heartbeat`** — liveness ping (§6).
 
@@ -173,7 +199,13 @@ exit from a crash.
 
 ```json
 {"v":1,"type":"registered"}
+{"v":1,"type":"registered","action_result":true}
 ```
+
+A hub that understands `action_result` sets the optional field to `true` for apps that
+advertised the capability. With the field absent or false, the app still handles `action` but
+must not send `action_result`. An older hub can ignore the capability at registration but
+does not understand the new message type.
 
 **`reject`** — refuses `hello` or `register`, then the hub closes the connection.
 
@@ -210,7 +242,16 @@ window.
 {"v":1,"type":"action","item_id":"pause"}
 ```
 
-The app ignores an unknown `item_id` (the menu may have changed in between).
+The app does not execute an unknown `item_id` (the menu may have changed in between). When
+action results are enabled, it replies with `ok: false`; otherwise it ignores the action.
+
+**Deferred delivery (hub behavior).** If the user runs an action while its app is closed, the
+hub launches the app normally and holds at most one pending action per app. A newer request
+replaces that app's previous pending action. Within **20 s** of the request, the hub sends the
+action once, after receiving `register` and a `menu` containing the enabled item. If the
+deadline passes without that menu, the hub drops the request and never delivers it later. Apps
+must handle `action` at any time after registration, including immediately after the initial
+menu and before the first heartbeat.
 
 **`quit`** — the hub asks the app to close cleanly.
 
@@ -270,11 +311,14 @@ The protocol version is a single integer, bumped only for **breaking** changes.
 Allowed **without** a version bump (additive):
 
 - new optional fields in an existing message;
-- new message types that are only sent to an app that declared a matching new capability in
-  `register`;
+- new message types gated on the receiver supporting them: an app advertises support in
+  `register`, and the hub acknowledges support for app-to-hub extensions such as
+  `action_result` in `registered`;
 - new values in `capabilities` and new `reject` codes.
 
-Receivers must therefore ignore unknown fields and unknown capabilities.
+Receivers must therefore ignore unknown fields and unknown capabilities. This does not require
+receivers to ignore unknown message types. A v0.1.x app does not offer `action_result`, and a
+v0.1.x hub does not acknowledge it; in either combination, actions work without results.
 
 Require a **new** version (breaking):
 
@@ -308,7 +352,8 @@ behind.
   this risk: such a process could already act as that user. Optional hardening for later: the hub
   reads the client's process id (`GetNamedPipeClientProcessId`) and checks that its executable path
   matches the installed app.
-- Neither side executes or evaluates anything it receives. Labels are displayed as plain text.
+- Neither side executes or evaluates anything it receives. Labels and action result messages
+  are displayed as plain text.
 
 ## 10. Design decisions
 
