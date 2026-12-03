@@ -41,6 +41,38 @@ pub(crate) fn verify_server_user(
     }
 }
 
+/// A single-use reply for one hub-initiated menu action.
+///
+/// It can be moved into an asynchronous task. On a connection that negotiated action results,
+/// dropping it without replying reports failure with no message. After disconnect, or when the
+/// hub does not support results, replying has no wire effect.
+pub struct ActionResponder {
+    reply: Option<(String, mpsc::UnboundedSender<Message>)>,
+}
+
+impl ActionResponder {
+    /// Report success or failure, with optional text truncated to 200 characters on the wire.
+    pub fn respond(mut self, ok: bool, message: Option<String>) {
+        self.send(ok, message);
+    }
+
+    fn send(&mut self, ok: bool, message: Option<String>) {
+        if let Some((item_id, sender)) = self.reply.take() {
+            let _ = sender.send(Message::ActionResult {
+                item_id,
+                ok,
+                message,
+            });
+        }
+    }
+}
+
+impl Drop for ActionResponder {
+    fn drop(&mut self) {
+        self.send(false, None);
+    }
+}
+
 /// The host's decision for a hub-initiated quit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuitDecision {
@@ -70,7 +102,8 @@ pub(crate) trait Icon: Send {
 pub(crate) trait Host: Send + Sync {
     fn dispatch(&self, job: Job) -> Result<(), String>;
     fn create_icon(&self) -> Result<Box<dyn Icon>, String>;
-    fn action(&self, item_id: String);
+    fn action(&self, item_id: String, response: ActionResponder);
+    fn supports_action_results(&self) -> bool;
     fn supports_show(&self) -> bool {
         false
     }
@@ -102,8 +135,13 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// Replace the app's complete hub menu. A menu must have been configured at startup.
-    pub fn replace_menu(&self, items: Vec<MenuItem>) -> Result<(), &'static str> {
+    /// Replace the app's complete hub menu with items that have no widget metadata.
+    pub fn replace_menu(&self, items: Vec<crate::MenuItem>) -> Result<(), &'static str> {
+        self.replace_menu_with_metadata(items.into_iter().map(Into::into).collect())
+    }
+    /// Replace the app's complete hub menu, including optional widget icons and groups.
+    /// A menu must have been configured at startup.
+    pub fn replace_menu_with_metadata(&self, items: Vec<MenuItem>) -> Result<(), &'static str> {
         if !self.has_menu {
             return Err("menu capability was not configured");
         }
@@ -333,14 +371,14 @@ impl Visual {
             log::error!("{name} dispatch: {error}");
         }
     }
-    fn action(self: &Arc<Self>, item_id: String) {
+    fn action(self: &Arc<Self>, item_id: String, response: ActionResponder) {
         if !self.state.lock().unwrap().menu.contains(&item_id) {
             return;
         }
         self.dispatch_session("action", move |visual| {
             let valid = visual.state.lock().unwrap().menu.contains(&item_id);
             if valid {
-                visual.host.action(item_id);
+                visual.host.action(item_id, response);
             }
         });
     }
@@ -511,11 +549,17 @@ impl FrameReader {
     }
 }
 
+struct SessionSettings {
+    unified: bool,
+    interval: Duration,
+    action_results: bool,
+}
+
 async fn handshake(
     connect: Connect,
     app: AppInfo,
     capabilities: Vec<Capability>,
-) -> Result<(Frames, bool, Duration), Failure> {
+) -> Result<(Frames, SessionSettings), Failure> {
     let mut frames = Frames::new(connect().await?);
     frames
         .send(&Message::Hello {
@@ -546,11 +590,19 @@ async fn handshake(
     if !HEARTBEAT_INTERVAL_RANGE_MS.contains(&heartbeat) {
         return Err(ProtocolError::Malformed("invalid heartbeat interval".into()).into());
     }
+    let offers_results = capabilities.contains(&Capability::ActionResult);
     frames
         .send(&Message::Register { app, capabilities })
         .await?;
     match frames.receive().await? {
-        Message::Registered => Ok((frames, unified, Duration::from_millis(heartbeat.into()))),
+        Message::Registered { action_result } => Ok((
+            frames,
+            SessionSettings {
+                unified,
+                interval: Duration::from_millis(heartbeat.into()),
+                action_results: offers_results && action_result,
+            },
+        )),
         Message::Reject { code, .. } => Err(Failure::Reject(code)),
         _ => Err(ProtocolError::Malformed("expected registered".into()).into()),
     }
@@ -717,7 +769,7 @@ fn handle_write_event(
 
 async fn session(
     frames: Frames,
-    interval: Duration,
+    settings: SessionSettings,
     menu: &mut Option<Vec<MenuItem>>,
     visual: &Arc<Visual>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
@@ -728,7 +780,7 @@ async fn session(
     let result = run_session(
         reader,
         &mut writer,
-        interval,
+        settings,
         menu,
         visual,
         commands,
@@ -743,12 +795,17 @@ async fn session(
 async fn run_session(
     mut reader: FrameReader,
     writer: &mut Writer,
-    interval: Duration,
+    settings: SessionSettings,
     menu: &mut Option<Vec<MenuItem>>,
     visual: &Arc<Visual>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Failure {
+    let SessionSettings {
+        interval,
+        action_results,
+        ..
+    } = settings;
     let write_limit = interval * MISSED_HEARTBEATS_LIMIT;
     if let Some(items) = menu.as_ref()
         && let Err(error) = writer.queue(
@@ -763,6 +820,8 @@ async fn run_session(
     }
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Replies are scoped to this writer: responders from a lost session cannot reach a new hub.
+    let (action_replies, mut action_rx) = mpsc::unbounded_channel();
     let (decisions, mut decision_rx) = mpsc::unbounded_channel();
     let mut pending: HashMap<u64, PendingQuit> = HashMap::new();
     let mut responding: HashMap<u64, tokio::time::Instant> = HashMap::new();
@@ -829,9 +888,15 @@ async fn run_session(
                 },
                 None => return if stopping.is_some() { Failure::Shutdown } else { Failure::Io(io::Error::new(io::ErrorKind::BrokenPipe, "writer stopped")) },
             },
+            Some(result) = action_rx.recv(), if action_results && !ending => {
+                if let Err(error) = writer.queue(vec![result], WriteTag::Ordinary, tokio::time::Instant::now() + write_limit) { return error; }
+            }
             incoming = reader.receive(), if !ending => match incoming {
                 Ok(Message::Unified { value }) => visual.unified(!value),
-                Ok(Message::Action { item_id }) if menu.is_some() => visual.action(item_id),
+                Ok(Message::Action { item_id }) if menu.is_some() => {
+                    let reply = action_results.then(|| (item_id.clone(), action_replies.clone()));
+                    visual.action(item_id, ActionResponder { reply });
+                }
                 Ok(Message::Show) if visual.host.supports_show() => visual.show(),
                 Ok(Message::Quit { id, reason }) if visual.host.supports_quit() => {
                     if seen.insert(id) {
@@ -898,12 +963,12 @@ async fn supervise(
             }
         };
         let failure = match result {
-            Ok((frames, unified, interval)) => {
+            Ok((frames, settings)) => {
                 backoff = 1;
-                visual.connected(!unified);
+                visual.connected(!settings.unified);
                 session(
                     frames,
-                    interval,
+                    settings,
                     &mut menu,
                     &visual,
                     &mut commands,
@@ -954,6 +1019,9 @@ pub(crate) fn start(config: Config, host: Arc<dyn Host>, connect: Connect) -> Ha
     }
     if has_menu {
         capabilities.push(Capability::Menu);
+        if host.supports_action_results() {
+            capabilities.push(Capability::ActionResult);
+        }
     }
     let initial_menu = menu_ids(config.menu.as_deref().unwrap_or_default());
     let visual = Arc::new(Visual {

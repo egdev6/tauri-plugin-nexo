@@ -1,6 +1,6 @@
 [package]
 name = "nexo-protocol"
-version = "0.1.0"
+version = "0.2.0"
 description = "Message types and framing for the Nexo hub IPC protocol"
 edition.workspace = true
 license.workspace = true

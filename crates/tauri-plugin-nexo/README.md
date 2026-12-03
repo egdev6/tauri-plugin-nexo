@@ -77,9 +77,55 @@ restores access, creating the normal icon if necessary; later sessions reuse it.
 
 Use `handle.replace_menu(items)` to replace the entire hub menu. At most 20 items and one 64 KiB
 encoded frame are accepted; rejection leaves the previous menu unchanged. Exclude the hub's own
-Open and Quit entries. Only known current item IDs reach the supplied action callback. Omit
-`.menu(...)` entirely if the app does not implement menu actions; no menu capability is advertised
+Open and Quit entries. Only known current item IDs reach the supplied action callback. Do not
+configure a menu if the app does not implement menu actions; no menu capability is advertised
 in that case.
+
+## Report action outcomes and set widget metadata
+
+Use `.menu_with_results(items, callback)` instead of `.menu(...)` to advertise `action_result`.
+It takes `MenuItemWithMetadata` (the protocol's `MenuItem`) in place of the original `MenuItem`.
+Its callback runs on the main thread, just like the original callback.
+
+```rust
+use tauri::{Manager, Runtime};
+use tauri_plugin_nexo::{MenuIcon, MenuItemWithMetadata, Options};
+
+fn recordings_menu<R: Runtime>(options: Options<R>) -> Result<Options<R>, &'static str> {
+    options.menu_with_results(
+        vec![MenuItemWithMetadata {
+            id: "show-recordings".into(),
+            label: "Show recordings".into(),
+            enabled: true,
+            checked: None,
+            icon: Some(MenuIcon::Open),
+            group: Some("Recording".into()),
+        }],
+        |app, _id, reply| {
+            let result = app.get_webview_window("recordings")
+                .ok_or_else(|| "Recordings window is unavailable".to_owned())
+                .and_then(|window| window.show().map_err(|error| error.to_string()));
+            match result {
+                Ok(()) => reply.respond(true, None),
+                Err(message) => reply.respond(false, Some(message)),
+            }
+        },
+    )
+}
+```
+
+`ActionResponder::respond(ok, message)` consumes the responder. It may be moved to an
+asynchronous task so the app can report actual completion without blocking the main thread.
+Dropping it without a reply reports failure with no message. The optional message is truncated
+to 200 characters. With an older hub, the action still runs and replies are not sent. After a
+disconnect, a reply from that connection is not replayed. Be ready for actions as soon as the
+initial menu is sent, including when a hub action launched the app.
+
+To set icons and groups without advertising results, use `.menu_with_metadata(items, callback)`
+with the same callback signature as `.menu(...)`. Use `handle.replace_menu_with_metadata(items)`
+for subsequent menu updates with metadata. Group labels over 40 characters are rejected. The
+original `MenuItem`, `.menu(...)` and `handle.replace_menu(...)` remain available for menus
+without metadata.
 
 ## Show, quit and coordinated exit
 
@@ -119,7 +165,8 @@ The pipe is restricted to the current user. Run these steps in a Windows termina
    appear; the hub console prints its registration and menu. Close/minimize the app normally.
 3. Enter `u` twice: the app's icon appears, then disappears. Enter `s` to show, unminimize and
    focus the window. Enter `a open` to exercise Antena's `open` menu action (use an advertised ID
-   for another host).
+   for another host). For hosts using `.menu_with_results(...)`, inspect the printed
+   `action_result` for that item.
 4. Enter `q`: inspect the printed `quit_result` and `bye`; Antena accepts and exits. Restart the
    app before continuing. A host that refuses quit stays open and prints its reason in the result.
 5. Enter `d`: the connection drops and the app icon recovers immediately, then hides again when

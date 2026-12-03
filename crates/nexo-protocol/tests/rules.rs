@@ -4,6 +4,144 @@ use nexo_protocol::{
     Capability, MAX_LINE_BYTES, Message, ProtocolError, RejectCode, VersionRange, decode, encode,
     negotiate, pipe_name,
 };
+use serde::Deserialize;
+
+fn assert_wire_round_trip(line: &str) {
+    assert_eq!(
+        encode(1, &decode(line, 1).unwrap()).unwrap(),
+        format!("{line}\n")
+    );
+}
+
+#[test]
+fn action_result_success_and_failure_round_trip() {
+    assert_wire_round_trip(r#"{"v":1,"type":"action_result","item_id":"pause","ok":true}"#);
+    assert_wire_round_trip(
+        r#"{"v":1,"type":"action_result","item_id":"pause","ok":false,"message":"Nothing is playing"}"#,
+    );
+}
+
+#[test]
+fn action_result_is_a_known_app_capability() {
+    let line = r#"{"v":1,"type":"register","app":{"id":"x","name":"X","version":"1.0.0"},"capabilities":["menu","action_result"]}"#;
+    let Message::Register { capabilities, .. } = decode(line, 1).unwrap() else {
+        panic!("expected register");
+    };
+    assert_eq!(capabilities, [Capability::Menu, Capability::ActionResult]);
+    assert_wire_round_trip(line);
+}
+
+#[test]
+fn registered_acknowledges_results_only_when_present() {
+    assert_wire_round_trip(r#"{"v":1,"type":"registered"}"#);
+    assert_wire_round_trip(r#"{"v":1,"type":"registered","action_result":true}"#);
+    let disabled = r#"{"v":1,"type":"registered","action_result":false}"#;
+    assert_eq!(
+        encode(1, &decode(disabled, 1).unwrap()).unwrap(),
+        "{\"v\":1,\"type\":\"registered\"}\n"
+    );
+}
+
+#[test]
+fn menu_metadata_is_optional_and_unknown_icon_strings_are_preserved() {
+    assert_wire_round_trip(
+        r#"{"v":1,"type":"menu","items":[{"id":"pause","label":"Pause","enabled":true,"checked":false}]}"#,
+    );
+    assert_wire_round_trip(
+        r#"{"v":1,"type":"menu","items":[{"id":"pause","label":"Pause","enabled":true,"checked":false,"icon":"pause","group":"Recording"},{"id":"next","label":"Next","enabled":false,"icon":"future-icon"}]}"#,
+    );
+}
+
+#[test]
+fn action_result_message_is_truncated_at_200_unicode_scalars() {
+    let text = "é".repeat(200);
+    let at_limit = format!(
+        r#"{{"v":1,"type":"action_result","item_id":"pause","ok":false,"message":"{text}"}}"#
+    );
+    assert_wire_round_trip(&at_limit);
+    let over_limit = at_limit.replace(&text, &format!("{text}💥"));
+    assert_eq!(
+        encode(1, &decode(&over_limit, 1).unwrap()).unwrap(),
+        format!("{at_limit}\n")
+    );
+}
+
+#[test]
+fn menu_group_above_40_unicode_scalars_is_malformed() {
+    let group = "é".repeat(40);
+    let at_limit = format!(
+        r#"{{"v":1,"type":"menu","items":[{{"id":"pause","label":"Pause","enabled":true,"group":"{group}"}}]}}"#
+    );
+    assert_wire_round_trip(&at_limit);
+    let over_limit = at_limit.replace(&group, &format!("{group}💥"));
+    assert_eq!(
+        decode(&over_limit, 1),
+        Err(ProtocolError::Malformed(
+            "menu group must be at most 40 characters".into()
+        ))
+    );
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum LegacyMessage {
+    Register { capabilities: Vec<LegacyCapability> },
+    Menu { items: Vec<LegacyItem> },
+    Registered,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacyCapability {
+    Menu,
+    #[serde(untagged)]
+    Other(String),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct LegacyItem {
+    id: String,
+    label: String,
+    enabled: bool,
+    checked: Option<bool>,
+}
+
+#[test]
+fn old_style_receiver_ignores_new_fields_and_capability() {
+    let cases = [
+        (
+            r#"{"v":1,"type":"register","app":{"id":"x","name":"X","version":"1.0.0"},"capabilities":["menu","action_result"]}"#,
+            LegacyMessage::Register {
+                capabilities: vec![
+                    LegacyCapability::Menu,
+                    LegacyCapability::Other("action_result".into()),
+                ],
+            },
+        ),
+        (
+            r#"{"v":1,"type":"menu","items":[{"id":"pause","label":"Pause","enabled":true,"checked":false,"icon":"pause","group":"Recording"}]}"#,
+            LegacyMessage::Menu {
+                items: vec![LegacyItem {
+                    id: "pause".into(),
+                    label: "Pause".into(),
+                    enabled: true,
+                    checked: Some(false),
+                }],
+            },
+        ),
+        (
+            r#"{"v":1,"type":"registered","action_result":true}"#,
+            LegacyMessage::Registered,
+        ),
+    ];
+    for (line, expected) in cases {
+        let wire = encode(1, &decode(line, 1).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LegacyMessage>(&wire).unwrap(),
+            expected
+        );
+    }
+}
 
 // §5: a message whose `v` the receiver does not support is a typed error, never a panic.
 #[test]

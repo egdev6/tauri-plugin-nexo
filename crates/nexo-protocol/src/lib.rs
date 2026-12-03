@@ -31,6 +31,12 @@ pub const QUIT_TIMEOUT_MS: u32 = 10_000;
 /// Maximum number of items in a `menu` message (docs §4.1).
 pub const MAX_MENU_ITEMS: usize = 20;
 
+/// Maximum length of a menu group label, in Unicode scalar values (docs §4.1).
+pub const MAX_MENU_GROUP_CHARS: usize = 40;
+
+/// Maximum length of an action result message, in Unicode scalar values (docs §4.1).
+pub const MAX_ACTION_RESULT_MESSAGE_CHARS: usize = 200;
+
 /// Name of the hub's named pipe for the user with the given string SID (docs §2).
 pub fn pipe_name(user_sid: &str) -> String {
     format!(r"\\.\pipe\nexo-hub-{user_sid}")
@@ -71,6 +77,68 @@ pub struct MenuItem {
     /// When present, the hub renders a checkbox item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
+    /// Optional widget icon. Receivers do not render unrecognized ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<MenuIcon>,
+    /// Optional widget group label, at most [`MAX_MENU_GROUP_CHARS`] characters.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_menu_group",
+        deserialize_with = "deserialize_menu_group"
+    )]
+    pub group: Option<String>,
+}
+
+fn char_limit(value: &str, max_chars: usize) -> usize {
+    value
+        .char_indices()
+        .nth(max_chars)
+        .map_or(value.len(), |(end, _)| end)
+}
+
+fn check_menu_group(group: Option<&str>) -> Result<(), &'static str> {
+    if group.is_some_and(|group| char_limit(group, MAX_MENU_GROUP_CHARS) < group.len()) {
+        Err("menu group must be at most 40 characters")
+    } else {
+        Ok(())
+    }
+}
+
+fn serialize_menu_group<S: serde::Serializer>(
+    group: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    check_menu_group(group.as_deref()).map_err(serde::ser::Error::custom)?;
+    group.serialize(serializer)
+}
+
+fn deserialize_menu_group<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let group = Option::<String>::deserialize(deserializer)?;
+    check_menu_group(group.as_deref()).map_err(serde::de::Error::custom)?;
+    Ok(group)
+}
+
+fn serialize_action_message<S: serde::Serializer>(
+    message: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    message
+        .as_deref()
+        .map(|message| &message[..char_limit(message, MAX_ACTION_RESULT_MESSAGE_CHARS)])
+        .serialize(serializer)
+}
+
+fn deserialize_action_message<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let mut message = Option::<String>::deserialize(deserializer)?;
+    if let Some(message) = &mut message {
+        message.truncate(char_limit(message, MAX_ACTION_RESULT_MESSAGE_CHARS));
+    }
+    Ok(message)
 }
 
 /// Defines a string enum whose unknown values are kept in `Other` instead of failing, so that new
@@ -113,8 +181,30 @@ open_enum! {
         Show => "show",
         /// The app can quit on request.
         Quit => "quit",
+        /// The app can report the outcome of an action when the hub opts in.
+        ActionResult => "action_result",
         /// The app sends menu items.
         Menu => "menu",
+    }
+}
+
+open_enum! {
+    /// Icon ids for widget menu items. Preserve other strings for forward compatibility.
+    MenuIcon {
+        Play => "play",
+        Stop => "stop",
+        Pause => "pause",
+        Record => "record",
+        Camera => "camera",
+        Note => "note",
+        Bug => "bug",
+        Idea => "idea",
+        Open => "open",
+        Settings => "settings",
+        Upload => "upload",
+        Download => "download",
+        Refresh => "refresh",
+        Star => "star",
     }
 }
 
@@ -156,6 +246,18 @@ pub enum Message {
     Menu {
         items: Vec<MenuItem>,
     },
+    ActionResult {
+        item_id: String,
+        ok: bool,
+        /// Optional plain text, truncated to [`MAX_ACTION_RESULT_MESSAGE_CHARS`] characters.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_action_message",
+            deserialize_with = "deserialize_action_message"
+        )]
+        message: Option<String>,
+    },
     Heartbeat {
         seq: u64,
     },
@@ -173,7 +275,11 @@ pub enum Message {
         unified: bool,
         heartbeat_interval_ms: u32,
     },
-    Registered,
+    Registered {
+        /// The hub will accept results from an app that advertised `action_result`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        action_result: bool,
+    },
     Reject {
         code: RejectCode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +306,7 @@ const KNOWN_TYPES: &[&str] = &[
     "hello",
     "register",
     "menu",
+    "action_result",
     "heartbeat",
     "quit_result",
     "bye",
